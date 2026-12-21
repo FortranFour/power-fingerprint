@@ -5,7 +5,7 @@ from homeassistant.const import Platform
 
 DOMAIN = "power_fingerprint"
 NAME = "Power Fingerprint"
-VERSION = "0.7.9"
+VERSION = "0.7.10"
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.SELECT,

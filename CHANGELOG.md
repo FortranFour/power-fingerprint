@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.10
+
+- Write sensor states only when they change materially: power by at least 1 W or
+  2 % (otherwise at most once a minute), energy by a watt-hour, coverage by half a
+  point (otherwise every 5 minutes), learning status at once for its state and
+  recorded counts and once a minute for live diagnostics. Power is kept to 0.1 W,
+  energy to 0.001 kWh and coverage to 0.1 %.
+- Record only descriptive attributes of the per-device and outdoor-block sensors;
+  evidence totals, scores, audit counts and solver figures stay live-only.
+  Regression tests keep the attribute lists in step with what is published.
+- No learning, calibration, model or energy-accounting changes.
+
 ## 0.7.9
 
 - Stop using concurrent whole-house transitions, including estimated remainders

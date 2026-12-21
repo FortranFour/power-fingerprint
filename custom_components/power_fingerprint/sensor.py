@@ -1,12 +1,13 @@
 """Sensor platform for Power Fingerprint."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import PowerFingerprintCoordinator
@@ -148,6 +149,107 @@ LEARNING_STATUS_ATTRIBUTES = (
 )
 
 
+# Attributes of the per-device sensors (coordinator.device_runtime_attributes),
+# in publication order. Evidence totals, confidence scores, audit counts and
+# suggestions move with every sample; only what describes the device's role is
+# recorded. A regression test keeps this list in step with the coordinator.
+DEVICE_RUNTIME_ATTRIBUTES = (
+    "model_version", "sample_count", "sanity_prior_usable", "learned_full_power_w",
+    "confidence", "confidence_score", "status", "quality", "validation_channel",
+    "channel_validation_status", "expected_range_w", "validated_sessions",
+    "historical_validated_cycles", "rejected_sessions", "readiness_credit",
+    "historical_readiness_credit", "readiness_evidence_total", "readiness_required_evidence",
+    "readiness_profile_quality", "readiness_reasons", "learned_profile_ready",
+    "learning_readiness_reasons", "weighted_soft_evidence", "soft_evidence_power_w",
+    "soft_evidence_ci_low_w", "soft_evidence_ci_high_w", "energy_dashboard_ready",
+    "energy_dashboard_exported", "profile_lifecycle", "manual_fixed_mode",
+    "manual_fixed_power_w", "manual_fixed_suggested_power_w", "manual_fixed_suggestion_source",
+    "manual_fixed_monitoring_for_improvement", "runtime_provider", "powercalc_profile_type",
+    "powercalc_handoff_status", "powercalc_power_sensor", "powercalc_energy_sensor",
+    "audit_observations", "audit_good", "audit_bad", "audit_last_error_pct",
+    "rich_session_count", "runtime_profile_fallback_active", "energy_outlier_filtered_count",
+    "active_calibration_allowed",
+)
+DEVICE_RUNTIME_RECORDED_ATTRIBUTES = frozenset(
+    {
+        "model_version", "confidence", "status", "learned_profile_ready",
+        "energy_dashboard_ready", "energy_dashboard_exported", "profile_lifecycle",
+        "manual_fixed_mode", "runtime_provider", "powercalc_handoff_status",
+    }
+)
+DEVICE_RUNTIME_UNRECORDED_ATTRIBUTES = (
+    frozenset(DEVICE_RUNTIME_ATTRIBUTES) - DEVICE_RUNTIME_RECORDED_ATTRIBUTES
+)
+
+# coordinator.outdoor_ensemble_attributes; the solver's working figures are not recorded.
+OUTDOOR_ENSEMBLE_ATTRIBUTES = (
+    "mode", "mature", "confidence", "equation_count", "unique_signature_count",
+    "rejected_equations", "rank", "required_rank", "rmse_w", "legacy_energy_kwh",
+    "member_power_w", "member_evidence", "predicted_total_w", "individual_identified_w",
+)
+OUTDOOR_ENSEMBLE_RECORDED_ATTRIBUTES = frozenset({"mode", "mature", "required_rank"})
+
+
+def _round(value: float | None, digits: int) -> float | None:
+    return None if value is None else round(float(value), digits)
+
+
+def _power_moved(old: Any, new: Any) -> bool:
+    """A power change worth a new state: 1 W or 2 %, whichever is larger."""
+    if old is None or new is None:
+        return old != new
+    return abs(new - old) >= max(1.0, 0.02 * max(abs(old), abs(new)))
+
+
+class PowerFingerprintSensor(PowerFingerprintEntity, SensorEntity):
+    """Writes a new state only when it means something.
+
+    The coordinator publishes every 5 s. Home Assistant stores a row each time a
+    state or any attribute changes, so without this every published float wobble
+    and every live diagnostic became a database row. A state is written at once
+    when availability, the value (beyond the sensor's own threshold) or a
+    recorded attribute changes; smaller changes and changes of unrecorded live
+    attributes are written at most once per heartbeat.
+    """
+
+    _pf_heartbeat_s = 600.0
+    _pf_last: tuple | None = None
+
+    def _pf_moved(self, old: Any, new: Any) -> bool:
+        return old != new
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        value = self.native_value
+        attrs = dict(getattr(self, "extra_state_attributes", None) or {})
+        skip = getattr(self, "_unrecorded_attributes", frozenset())
+        recorded = {k: v for k, v in attrs.items() if k not in skip}
+        available = self.available
+        now = time.monotonic()
+        last = self._pf_last
+        if last is not None:
+            old_value, old_recorded, old_attrs, old_available, written = last
+            material = (
+                available != old_available
+                or recorded != old_recorded
+                or self._pf_moved(old_value, value)
+            )
+            if not material and not (
+                (value != old_value or attrs != old_attrs)
+                and now - written >= self._pf_heartbeat_s
+            ):
+                return
+        self._pf_last = (value, recorded, attrs, available, now)
+        self.async_write_ha_state()
+
+
+class _PowerSensor(PowerFingerprintSensor):
+    _pf_heartbeat_s = 60.0
+
+    def _pf_moved(self, old: Any, new: Any) -> bool:
+        return _power_moved(old, new)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -174,7 +276,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class GlobalPowerSensor(PowerFingerprintEntity, SensorEntity):
+class GlobalPowerSensor(_PowerSensor):
     """One global power accounting sensor."""
 
     _attr_device_class = SensorDeviceClass.POWER
@@ -190,11 +292,18 @@ class GlobalPowerSensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        return self.coordinator.data.get(self._data_key) if self.coordinator.data else None
+        return _round(self.coordinator.data.get(self._data_key), 1) if self.coordinator.data else None
 
 
-class CoverageSensor(PowerFingerprintEntity, SensorEntity):
+class CoverageSensor(PowerFingerprintSensor):
     """How much of residual power is currently identified."""
+
+    _pf_heartbeat_s = 300.0
+
+    def _pf_moved(self, old: Any, new: Any) -> bool:
+        if old is None or new is None:
+            return old != new
+        return abs(new - old) >= 0.5
 
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -211,10 +320,10 @@ class CoverageSensor(PowerFingerprintEntity, SensorEntity):
         if not self.coordinator.data:
             return None
         value = self.coordinator.data.get("coverage_percent")
-        return float(value) if value is not None else None
+        return round(float(value), 1) if value is not None else None
 
 
-class LiveIsolationSummarySensor(PowerFingerprintEntity, SensorEntity):
+class LiveIsolationSummarySensor(PowerFingerprintSensor):
     """Small dashboard summary that changes only when its counts/status change."""
 
     _attr_icon = "mdi:fingerprint"
@@ -234,8 +343,12 @@ class LiveIsolationSummarySensor(PowerFingerprintEntity, SensorEntity):
         return dict((self.coordinator.data or {}).get("live_isolation_summary", {}))
 
 
-class LearningStatusSensor(PowerFingerprintEntity, SensorEntity):
+class LearningStatusSensor(PowerFingerprintSensor):
     """Human-readable learning diagnostics."""
+
+    # The live diagnostics refresh dashboards once a minute; the state and the
+    # recorded counts are written as soon as they change.
+    _pf_heartbeat_s = 60.0
 
     _attr_icon = "mdi:brain"
     _unrecorded_attributes = (
@@ -381,8 +494,9 @@ class LearningStatusSensor(PowerFingerprintEntity, SensorEntity):
         }
 
 
-class OutdoorBlockPowerSensor(PowerFingerprintEntity, SensorEntity):
+class OutdoorBlockPowerSensor(_PowerSensor):
     """Aggregate residual assigned to the stable nighttime outdoor-light block."""
+    _unrecorded_attributes = frozenset(OUTDOOR_ENSEMBLE_ATTRIBUTES) - OUTDOOR_ENSEMBLE_RECORDED_ATTRIBUTES
     _attr_name = "Outdoor lighting block power"
     _attr_icon = "mdi:outdoor-lamp"
     _attr_device_class = SensorDeviceClass.POWER
@@ -395,7 +509,7 @@ class OutdoorBlockPowerSensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float:
-        return self.coordinator.outdoor_block_power_w
+        return _round(self.coordinator.outdoor_block_power_w, 1)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -406,8 +520,9 @@ class OutdoorBlockPowerSensor(PowerFingerprintEntity, SensorEntity):
         }
 
 
-class OutdoorBlockEnergySensor(PowerFingerprintEntity, SensorEntity):
+class OutdoorBlockEnergySensor(PowerFingerprintSensor):
     """Energy integrated from aggregate outdoor-block attribution."""
+    _unrecorded_attributes = frozenset(OUTDOOR_ENSEMBLE_ATTRIBUTES) - OUTDOOR_ENSEMBLE_RECORDED_ATTRIBUTES
     _attr_name = "Outdoor lighting block energy"
     _attr_icon = "mdi:lightning-bolt"
     _attr_device_class = SensorDeviceClass.ENERGY
@@ -420,7 +535,7 @@ class OutdoorBlockEnergySensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float:
-        return self.coordinator.outdoor_block_energy_kwh
+        return _round(self.coordinator.outdoor_block_energy_kwh, 3)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -431,7 +546,7 @@ class OutdoorBlockEnergySensor(PowerFingerprintEntity, SensorEntity):
         }
 
 
-class DevicePowerSensor(PowerFingerprintEntity, SensorEntity):
+class DevicePowerSensor(_PowerSensor):
     """Deprecated power alias retained for entity-registry compatibility."""
 
     _attr_entity_registry_enabled_default = False
@@ -453,7 +568,7 @@ class DevicePowerSensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float:
-        return self.coordinator.device_power_w(self.source_entity)
+        return _round(self.coordinator.device_power_w(self.source_entity), 1)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -466,9 +581,10 @@ class DevicePowerSensor(PowerFingerprintEntity, SensorEntity):
         }
 
 
-class IsolatedPowerSensor(PowerFingerprintEntity, SensorEntity):
+class IsolatedPowerSensor(_PowerSensor):
     """Live session-isolated power for one tracked source entity."""
 
+    _unrecorded_attributes = DEVICE_RUNTIME_UNRECORDED_ATTRIBUTES
     _attr_device_class = SensorDeviceClass.POWER
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = UnitOfPower.WATT
@@ -488,16 +604,17 @@ class IsolatedPowerSensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        return self.coordinator.device_isolated_power_w(self.source_entity)
+        return _round(self.coordinator.device_isolated_power_w(self.source_entity), 1)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         return {"source_entity": self.source_entity, **self.coordinator.device_runtime_attributes(self.source_entity)}
 
 
-class IsolatedEnergySensor(PowerFingerprintEntity, SensorEntity):
+class IsolatedEnergySensor(PowerFingerprintSensor):
     """Cumulative energy integrated only from trustworthy isolated power."""
 
+    _unrecorded_attributes = DEVICE_RUNTIME_UNRECORDED_ATTRIBUTES
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
@@ -517,7 +634,7 @@ class IsolatedEnergySensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float:
-        return self.coordinator.device_isolated_energy_kwh(self.source_entity)
+        return _round(self.coordinator.device_isolated_energy_kwh(self.source_entity), 3)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -528,7 +645,7 @@ class IsolatedEnergySensor(PowerFingerprintEntity, SensorEntity):
         }
 
 
-class DeviceEnergySensor(PowerFingerprintEntity, SensorEntity):
+class DeviceEnergySensor(PowerFingerprintSensor):
     """Deprecated cumulative-energy compatibility entity."""
 
     _attr_entity_registry_enabled_default = False
@@ -550,7 +667,7 @@ class DeviceEnergySensor(PowerFingerprintEntity, SensorEntity):
 
     @property
     def native_value(self) -> float:
-        return self.coordinator.device_energy_kwh(self.source_entity)
+        return _round(self.coordinator.device_energy_kwh(self.source_entity), 3)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

@@ -6,22 +6,27 @@ whole-house power after subtracting directly metered loads. It integrates
 estimated device energy and can export mature profiles to a private local
 Powercalc library.
 
-Version **0.7.9** · Home Assistant **2026.10 or later** · MIT license
+Version **0.7.10** · Home Assistant **2026.10 or later** · MIT license
 
-## What changed in 0.7.9
+## What changed in 0.7.10
 
-Concurrent household power changes no longer count as evidence for an individual
-device's wattage. Earlier versions could incorrectly mark a small light as learned
-and ready for Powercalc at hundreds of watts without a validated session.
+Far less for Home Assistant's database to store. Power Fingerprint publishes every
+5 seconds; until now every small wobble of a power reading and every change of a
+live diagnostic became a new database row, with all attributes. Sensors now write
+a new state only when it means something:
 
-On startup, model schema 12 removes contaminated concurrent-transition evidence
-and pairing credit, then rechecks affected unexported profiles. Accepted edges,
-validated sessions, accumulated energy, and explicit fixed settings are retained.
-A profile may return to learning and the calibration queue. Historical energy is
-preserved without claiming that past estimates were accurate.
+- power: a change of at least 1 W or 2 %, otherwise at most once a minute;
+- energy: each new watt-hour (states are kept to 0.001 kWh);
+- coverage: a change of half a percentage point, otherwise every 5 minutes;
+- learning status: a new state or recorded count at once, live diagnostics once a minute.
+
+Per-device and outdoor-block sensors keep what describes the device in history
+(status, confidence, lifecycle, readiness, export and fixed mode) and leave the
+evidence figures, which change with every sample, out. Every attribute remains
+available in the live state. Learning, calibration and energy accounting are unchanged.
 
 Update through HACS and restart Home Assistant. See
-[release notes](docs/RELEASE_0.7.9.md) and the [changelog](CHANGELOG.md).
+[release notes](docs/RELEASE_0.7.10.md) and the [changelog](CHANGELOG.md).
 
 ## Installation with HACS
 

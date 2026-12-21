@@ -1053,6 +1053,69 @@ class RecorderTests(unittest.TestCase):
         eng._sample_buffer.append(models.Sample(co.time.monotonic(), 900))
         self.assertEqual(recorded(), first)
 
+    def test_device_attribute_list_matches_published_attributes(self):
+        eng = engine(("switch.a",))
+        eng.data = eng.snapshot()
+        attrs = sensors.IsolatedPowerSensor(eng, "switch.a").extra_state_attributes
+        self.assertEqual(tuple(k for k in attrs if k != "source_entity"), sensors.DEVICE_RUNTIME_ATTRIBUTES)
+        unrecorded = sensors.IsolatedEnergySensor._unrecorded_attributes
+        self.assertTrue(unrecorded.isdisjoint(sensors.DEVICE_RUNTIME_RECORDED_ATTRIBUTES))
+        for volatile in ("weighted_soft_evidence", "confidence_score", "sample_count", "audit_observations"):
+            self.assertIn(volatile, unrecorded)
+        self.assertNotIn("source_entity", unrecorded)
+
+    def test_outdoor_attribute_list_matches_published_attributes(self):
+        eng = engine(("switch.a",))
+        self.assertEqual(tuple(eng.outdoor_ensemble_attributes), sensors.OUTDOOR_ENSEMBLE_ATTRIBUTES)
+
+    def _gated(self, sensor):
+        sensor.available = True
+        sensor.async_write_ha_state = Mock()
+        return sensor.async_write_ha_state
+
+    def test_power_sensor_writes_only_real_changes(self):
+        eng = engine(("switch.a",))
+        eng.data = {"residual_power_w": 271.04}
+        sensor = sensors.GlobalPowerSensor(eng, "residual", "Residual", "residual_power_w")
+        write = self._gated(sensor)
+        clock = [1000.0]
+        with patch.object(sensors.time, "monotonic", lambda: clock[0]):
+            sensor._handle_coordinator_update()                  # first state
+            self.assertEqual(write.call_count, 1)
+            for w in (272.0, 270.6, 273.9):                     # within 2 %: not written
+                clock[0] += 5
+                eng.data = {"residual_power_w": w}
+                sensor._handle_coordinator_update()
+            self.assertEqual(write.call_count, 1)
+            clock[0] += 5
+            eng.data = {"residual_power_w": 320.0}              # a real change: written at once
+            sensor._handle_coordinator_update()
+            self.assertEqual(write.call_count, 2)
+            eng.data = {"residual_power_w": 321.0}
+            clock[0] += 61                                      # a small drift reaches the state within a minute
+            sensor._handle_coordinator_update()
+            self.assertEqual(write.call_count, 3)
+            clock[0] += 61                                      # nothing changed: nothing written
+            sensor._handle_coordinator_update()
+            self.assertEqual(write.call_count, 3)
+
+    def test_energy_sensor_writes_once_per_watt_hour(self):
+        eng = engine(("switch.a",))
+        eng.data = eng.snapshot()
+        sensor = sensors.IsolatedEnergySensor(eng, "switch.a")
+        write = self._gated(sensor)
+        model = eng.models["switch.a"]
+        model.isolated_energy_kwh = 1.2340
+        sensor._handle_coordinator_update()
+        for kwh in (1.23401, 1.23420, 1.23449):                 # under 1 Wh of change
+            model.isolated_energy_kwh = kwh
+            sensor._handle_coordinator_update()
+        self.assertEqual(write.call_count, 1)
+        model.isolated_energy_kwh = 1.2352
+        sensor._handle_coordinator_update()
+        self.assertEqual(write.call_count, 2)
+        self.assertEqual(sensor.native_value, 1.235)
+
 
 if __name__ == "__main__":
     unittest.main()
